@@ -1,0 +1,315 @@
+// src/pages/patient/Messages.jsx
+import { useState, useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
+import { useLocation } from 'react-router-dom';
+import { Send, Search, Loader2, ArrowLeft, MessageCircle } from 'lucide-react';
+import PatientSidebar from './Sidebar';
+import { useAuth } from '../../context/AuthContext';
+import { messageAPI } from '../../services/api';
+import { getSocket } from '../../services/socket';
+
+const timeStr = (dateStr) => {
+    if (!dateStr) return '';
+    const d = new Date(dateStr);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+};
+
+const PatientMessages = () => {
+    const { user } = useAuth();
+    const location = useLocation();
+    const [conversations, setConversations] = useState([]);
+    const [activeConvo, setActiveConvo] = useState(null);
+    const [messages, setMessages] = useState([]);
+    const [newMessage, setNewMessage] = useState('');
+    const [loading, setLoading] = useState(true);
+    const [sendingMsg, setSendingMsg] = useState(false);
+    const messageEndRef = useRef(null);
+    const activeConvoRef = useRef(null);
+
+    useEffect(() => {
+        activeConvoRef.current = activeConvo;
+    }, [activeConvo]);
+
+    const totalUnread = conversations.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
+
+    useEffect(() => {
+        const fetchConversations = async () => {
+            try {
+                const { data } = await messageAPI.getConversations();
+                const convos = data.conversations || [];
+
+                // Pin doctor@youtherapist.com conversation at the top
+                const PINNED_EMAIL = 'doctor@youtherapist.com';
+                const pinnedIndex = convos.findIndex(c => c.partner?.email === PINNED_EMAIL);
+                if (pinnedIndex > 0) {
+                    const [pinned] = convos.splice(pinnedIndex, 1);
+                    convos.unshift(pinned);
+                }
+                setConversations(convos);
+
+                const target = location.state?.targetPartner;
+                if (target) {
+                    const existing = convos.find(c => c.partner?._id === target._id);
+                    setActiveConvo(existing || { partner: target, lastMessage: null, unreadCount: 0 });
+                } else if (convos.length > 0 && window.innerWidth >= 768) {
+                    setActiveConvo(convos[0]);
+                }
+            } catch (err) {
+                console.error(err);
+            } finally {
+                setLoading(false);
+            }
+        };
+        fetchConversations();
+    }, []);
+
+    useEffect(() => {
+        if (!activeConvo?.partner?._id) return;
+
+        const fetchMessages = async () => {
+            try {
+                const { data } = await messageAPI.getMessages(activeConvo.partner._id);
+                setMessages(data.messages || []);
+                setConversations(prev => prev.map(c =>
+                    c.partner?._id === activeConvo.partner._id ? { ...c, unreadCount: 0 } : c
+                ));
+            } catch (err) {
+                console.error(err);
+            }
+        };
+        fetchMessages();
+    }, [activeConvo?.partner?._id]);
+
+    useEffect(() => {
+        messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }, [messages]);
+
+    useEffect(() => {
+        const socket = getSocket();
+        if (!socket) return;
+
+        const handleNewMessage = (msg) => {
+            const current = activeConvoRef.current;
+
+            setConversations(prev => prev.map(c => {
+                if (c.partner?._id === msg.sender || c.partner?._id === msg.receiver) {
+                    const isPartnerSending = c.partner?._id === msg.sender;
+                    const isCurrentlyActive = current?.partner?._id === c.partner?._id;
+                    const unreadInc = isPartnerSending && !isCurrentlyActive ? 1 : 0;
+                    return { ...c, unreadCount: (c.unreadCount || 0) + unreadInc, lastMessage: msg };
+                }
+                return c;
+            }));
+
+            if (current && (String(msg.sender) === String(current.partner?._id) || String(msg.receiver) === String(current.partner?._id))) {
+                const myId = String(user?._id || user?.id || '');
+                const isOwnMessage = myId && (String(msg.sender) === myId || String(msg.sender?._id) === myId);
+                if (!isOwnMessage) {
+                    setMessages(prev => {
+                        const isDupe = prev.some(m => {
+                            if (m._id && msg._id && String(m._id) === String(msg._id)) return true;
+                            if (!msg._id && m.text === msg.text && String(m.sender) === String(msg.sender)) {
+                                return Math.abs(new Date(m.createdAt) - new Date(msg.createdAt)) < 2000;
+                            }
+                            return false;
+                        });
+                        if (isDupe) return prev;
+                        return [...prev, msg];
+                    });
+                    messageAPI.markAsRead(current.partner._id).catch(() => {});
+                }
+            }
+        };
+
+        socket.on('message:receive', handleNewMessage);
+        return () => socket.off('message:receive', handleNewMessage);
+    }, [user?._id]);
+
+    const handleSend = async (e) => {
+        e?.preventDefault();
+        const text = newMessage.trim();
+        if (!text || !activeConvo) return;
+
+        setNewMessage('');
+        setSendingMsg(true);
+
+        const optimistic = {
+            _id: `optimistic-${Date.now()}`,
+            sender: user?._id,
+            receiver: activeConvo.partner?._id,
+            text,
+            createdAt: new Date().toISOString(),
+        };
+        setMessages(prev => [...prev, optimistic]);
+
+        try {
+            const { data } = await messageAPI.send({ receiverId: activeConvo.partner?._id, text });
+            setMessages(prev => prev.map(m => m._id === optimistic._id ? data.message : m));
+        } catch (err) {
+            setMessages(prev => prev.filter(m => m._id !== optimistic._id));
+            setNewMessage(text);
+        } finally {
+            setSendingMsg(false);
+        }
+    };
+
+    const handleKeyDown = (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            handleSend();
+        }
+    };
+
+    return (
+        <div className="min-h-screen bg-background">
+            <PatientSidebar unreadMessages={totalUnread} />
+
+            <main className="lg:ml-[260px] pt-16 lg:pt-6 flex flex-col" style={{ height: '100dvh' }}>
+                <div className="px-4 md:px-6 lg:px-8 py-4 lg:py-6 flex-shrink-0">
+                    <h1 className="font-display text-xl md:text-2xl font-bold text-text-primary">
+                        <span className="gradient-text">Messages</span>
+                    </h1>
+                </div>
+
+                <div className="flex-1 overflow-hidden px-4 md:px-6 lg:px-8 pb-4 lg:pb-6">
+                <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="h-full max-w-5xl mx-auto">
+                    <div className="card overflow-hidden h-full" style={{ minHeight: 0 }}>
+                        <div className="flex h-full">
+                            <div className={`w-full md:w-72 border-r border-gray-100 flex-col ${activeConvo ? 'hidden md:flex' : 'flex'}`}>
+                                <div className="p-3 border-b border-gray-100">
+                                    <div className="relative">
+                                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-text-secondary/50" />
+                                        <input placeholder="Search messages..." className="input-field !pl-10 !py-2 text-sm" readOnly />
+                                    </div>
+                                </div>
+                                <div className="flex-1 overflow-y-auto">
+                                    {loading ? (
+                                        <div className="flex items-center justify-center py-8">
+                                            <Loader2 className="w-6 h-6 animate-spin text-primary" />
+                                        </div>
+                                    ) : conversations.length > 0 ? (
+                                        conversations.map((convo, i) => (
+                                            <div
+                                                key={convo.partner?._id || i}
+                                                onClick={() => setActiveConvo(convo)}
+                                                className={`flex items-center gap-3 p-3 cursor-pointer transition-colors
+                                                    ${activeConvo?.partner?._id === convo?.partner?._id ? 'bg-primary-light' : 'hover:bg-gray-50'}`}
+                                            >
+                                                <div className="w-10 h-10 rounded-xl bg-primary-light flex items-center justify-center text-xl flex-shrink-0 overflow-hidden">
+                                                    {convo.partner?.profilePic ? (
+                                                        <img src={convo.partner.profilePic} alt={convo.partner.name} className="w-full h-full object-cover" />
+                                                    ) : '👨‍⚕️'}
+                                                </div>
+                                                <div className="flex-1 min-w-0">
+                                                    <p className="text-sm font-semibold text-text-primary truncate">
+                                                        {convo.partner?.name
+                                                            ? (convo.partner.name.toLowerCase().startsWith('dr') ? convo.partner.name : `Dr. ${convo.partner.name}`)
+                                                            : convo.partner?.email || 'Therapist'}
+                                                    </p>
+                                                    <p className="text-xs text-text-secondary truncate">{convo.lastMessage?.text || 'Start a conversation'}</p>
+                                                </div>
+                                                {convo.unreadCount > 0 && (
+                                                    <span className="bg-danger text-white text-xs font-bold px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                                                        {convo.unreadCount}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        ))
+                                    ) : (
+                                        <div className="flex flex-col items-center justify-center py-12 text-text-secondary text-sm px-4 text-center">
+                                            <MessageCircle className="w-8 h-8 text-gray-300 mb-2" />
+                                            <p>No messages yet.</p>
+                                            <p className="text-xs mt-1 text-text-secondary/70">Book a session to start chatting with your therapist.</p>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className={`flex-1 min-w-0 flex flex-col ${!activeConvo ? 'hidden md:flex' : 'flex'}`}>
+                                {activeConvo ? (
+                                    <>
+                                        <div className="flex items-center gap-3 p-4 border-b border-gray-100 bg-white">
+                                            <button
+                                                onClick={() => setActiveConvo(null)}
+                                                className="md:hidden p-2 -ml-2 rounded-xl hover:bg-gray-100 text-text-secondary transition-colors"
+                                            >
+                                                <ArrowLeft className="w-5 h-5" />
+                                            </button>
+                                            <div className="w-10 h-10 rounded-xl bg-primary-light flex items-center justify-center text-xl overflow-hidden">
+                                                {activeConvo.partner?.profilePic ? (
+                                                    <img src={activeConvo.partner.profilePic} alt={activeConvo.partner.name} className="w-full h-full object-cover" />
+                                                ) : '👨‍⚕️'}
+                                            </div>
+                                            <div>
+                                                <p className="font-semibold text-text-primary text-sm">
+                                                    {activeConvo.partner?.name
+                                                        ? (activeConvo.partner.name.toLowerCase().startsWith('dr') ? activeConvo.partner.name : `Dr. ${activeConvo.partner.name}`)
+                                                        : activeConvo.partner?.email || 'Therapist'}
+                                                </p>
+                                                <p className="text-xs text-success flex items-center gap-1">
+                                                    <span className="w-2 h-2 bg-success rounded-full inline-block" /> Online
+                                                </p>
+                                            </div>
+                                        </div>
+
+                                        <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-gray-50/30">
+                                            {messages.map((msg, i) => {
+                                                const isOwn = msg.sender === user?._id || msg.sender?._id === user?._id;
+                                                const isOptimistic = String(msg._id).startsWith('optimistic-');
+                                                return (
+                                                    <div key={msg._id || i} className={`flex ${isOwn ? 'justify-end' : 'justify-start'}`}>
+                                                        <div className={`max-w-[85%] sm:max-w-[75%] md:max-w-[70%] px-4 py-2.5 rounded-2xl text-sm shadow-sm whitespace-pre-line ${isOwn
+                                                            ? 'bg-primary text-white rounded-br-md'
+                                                            : 'bg-white text-text-primary rounded-bl-md border border-gray-100'
+                                                        } ${isOptimistic ? 'opacity-70' : ''}`}>
+                                                            <p className="leading-relaxed break-words overflow-hidden [word-break:break-word]">{msg.text}</p>
+                                                            <p className={`text-[10px] mt-1 text-right ${isOwn ? 'text-white/60' : 'text-text-secondary'}`}>
+                                                                {timeStr(msg.createdAt)}
+                                                            </p>
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                            <div ref={messageEndRef} />
+                                        </div>
+
+                                        <div className="p-3 border-t border-gray-100 bg-white flex items-end gap-2 flex-shrink-0">
+                                            <textarea
+                                                rows={1}
+                                                value={newMessage}
+                                                onChange={(e) => {
+                                                    setNewMessage(e.target.value);
+                                                    e.target.style.height = 'auto';
+                                                    e.target.style.height = Math.min(e.target.scrollHeight, 100) + 'px';
+                                                }}
+                                                onKeyDown={handleKeyDown}
+                                                placeholder="Type a message…"
+                                                className="input-field flex-1 !py-2.5 resize-none text-sm"
+                                                style={{ minHeight: 40, maxHeight: 100, overflowY: 'auto' }}
+                                            />
+                                            <button
+                                                onClick={handleSend}
+                                                disabled={sendingMsg || !newMessage.trim()}
+                                                className="btn-primary !p-2.5 disabled:opacity-50 flex-shrink-0 w-10 h-10 flex items-center justify-center"
+                                            >
+                                                {sendingMsg ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                                            </button>
+                                        </div>
+                                    </>
+                                ) : (
+                                    <div className="flex-1 flex flex-col items-center justify-center text-text-secondary gap-3">
+                                        <MessageCircle className="w-12 h-12 text-gray-200" />
+                                        <p className="text-sm font-medium">Select a conversation to start chatting</p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </motion.div>
+                </div>
+            </main>
+        </div>
+    );
+};
+
+export default PatientMessages;
